@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import Photos
+import UIKit
 
 /// Copies the photos and videos taken after the backup was turned on to the NAS, in their
 /// original format, into `Respaldo iPhone/año/mes`. It only reads the iPhone library and
@@ -161,6 +162,10 @@ final class PhoneBackup: ObservableObject {
                         if fraction - self.currentFraction >= 0.02 || fraction == 1 { self.currentFraction = fraction }
                     }
                 }
+                // Its thumbnail comes from the iPhone, so it never shows gray on the NAS tab.
+                if !result.files.isEmpty, let image = await Self.thumbnail(asset) {
+                    for file in result.files { NASImageLoader.store(image, for: file.url) }
+                }
                 // On the NAS tab right away, on the day it was taken.
                 GalleryStore.shared.addBackedUp(result.files, folder: result.folder, date: asset.creationDate ?? Date(),
                                                 aspect: asset.pixelHeight > 0 ? Double(asset.pixelWidth) / Double(asset.pixelHeight) : 1,
@@ -190,6 +195,19 @@ final class PhoneBackup: ObservableObject {
                 if Task.isCancelled { return }
                 problem = "En pausa: se reanudará cuando el NAS responda."
                 return
+            }
+        }
+    }
+
+    private static func thumbnail(_ asset: PHAsset) async -> UIImage? {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = true
+        return await withCheckedContinuation { continuation in
+            let side = NASImageLoader.thumbnailPixels
+            PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: side, height: side), contentMode: .aspectFit, options: options) { image, _ in
+                continuation.resume(returning: image)
             }
         }
     }

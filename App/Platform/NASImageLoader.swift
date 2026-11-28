@@ -68,6 +68,23 @@ actor NASImageLoader {
 
     nonisolated func cached(_ url: URL) -> UIImage? { memory.object(forKey: url.absoluteString as NSString) }
 
+    /// Makes and keeps the thumbnails of these items ahead of time (the newest of the NAS),
+    /// one at a time and behind what the screen asks for.
+    func warm(_ items: [GalleryItem], account: NASAccount) async {
+        for item in items {
+            if Task.isCancelled { return }
+            guard let url = item.nasURL, running[url.absoluteString] == nil,
+                  !FileManager.default.fileExists(atPath: Self.diskFile(url).path) else { continue }
+            _ = await Self.produceThumbnail(item, url: url, account: account, gate: gate, loader: self)
+        }
+    }
+
+    /// A thumbnail made elsewhere (from the iPhone photo that was just copied to the NAS).
+    static func store(_ image: UIImage, for url: URL) {
+        guard let jpeg = image.jpegData(compressionQuality: 0.82) else { return }
+        try? jpeg.write(to: diskFile(url), options: .atomic)
+    }
+
     /// Thumbnails are being made for the screen right now.
     func isBusy() -> Bool { !running.isEmpty }
 
@@ -125,7 +142,7 @@ actor NASImageLoader {
         synologyHits[scope] = stats
     }
 
-    private static func diskFile(_ url: URL) -> URL { folder.appendingPathComponent(Files.key(url.absoluteString) + ".jpg") }
+    static func diskFile(_ url: URL) -> URL { folder.appendingPathComponent(Files.key(url.absoluteString) + ".jpg") }
 
     static func synologyThumbnailURL(_ url: URL) -> URL {
         url.deletingLastPathComponent().appendingPathComponent("@eaDir", isDirectory: true)

@@ -89,6 +89,8 @@ struct NASIndex: Codable {
     var folders: [String: CachedFolder]?
     /// 2: dates from the NAS file when the folder agrees. Older indexes are searched again in full.
     var version: Int?
+    /// Saved with dates and shapes already applied and in order: used as it is at launch.
+    var prepared: Bool?
 }
 
 enum GalleryError: LocalizedError {

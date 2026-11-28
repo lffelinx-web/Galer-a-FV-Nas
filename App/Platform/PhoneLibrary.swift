@@ -49,6 +49,19 @@ final class PhoneLibrary: NSObject, PHPhotoLibraryChangeObserver {
         return items
     }
 
+    /// Where each photo was taken, read apart from the library so opening the app does not
+    /// wait for it: `[latitude, longitude]` by local identifier.
+    nonisolated static func locations() -> [String: [Double]] {
+        let result = PHAsset.fetchAssets(with: nil)
+        var places: [String: [Double]] = [:]
+        result.enumerateObjects { asset, _, _ in
+            if let coordinate = asset.location?.coordinate, GeoPlace.valid(coordinate.latitude, coordinate.longitude) {
+                places[asset.localIdentifier] = [coordinate.latitude, coordinate.longitude]
+            }
+        }
+        return places
+    }
+
     nonisolated static func fetchAll() -> ([GalleryItem], [String: PHAsset]) {
         let result = PHAsset.fetchAssets(with: sortedOptions())
         var items: [GalleryItem] = []
@@ -163,7 +176,6 @@ extension GalleryItem {
                   date: asset.creationDate ?? asset.modificationDate ?? Date(timeIntervalSince1970: 0), kind: kind,
                   aspect: asset.pixelHeight > 0 ? Double(asset.pixelWidth) / Double(asset.pixelHeight) : 1,
                   duration: asset.mediaType == .video ? asset.duration : nil, name: "", bytes: nil, folder: nil, favorite: false,
-                  screenshot: asset.mediaSubtypes.contains(.photoScreenshot), exactDate: nil,
-                  latitude: asset.location.map { $0.coordinate.latitude }, longitude: asset.location.map { $0.coordinate.longitude })
+                  screenshot: asset.mediaSubtypes.contains(.photoScreenshot))
     }
 }

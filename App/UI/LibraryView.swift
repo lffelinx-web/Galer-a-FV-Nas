@@ -566,7 +566,7 @@ struct LibraryView: View {
     }
 
     @ViewBuilder private var empty: some View {
-        if !store.loaded || store.scanning {
+        if !store.loaded || store.scanning || store.loadingIndex {
             VStack(spacing: 14) {
                 ProgressView()
                 Text(store.scanStatus ?? "Cargando fotos…").font(.subheadline).foregroundStyle(Palette.secondary)

@@ -86,6 +86,8 @@ final class GalleryStore: ObservableObject {
     @Published private(set) var revision = 0
     @Published private(set) var nasRevision = 0
     @Published private(set) var loaded = false
+    /// The NAS list is being read from the iPhone at launch.
+    @Published private(set) var loadingIndex = false
     @Published private(set) var photoAccess = PhotoAccess.notDetermined
     @Published private(set) var nasState = NASState.notConfigured
     @Published private(set) var lastRoute: String?
@@ -138,6 +140,10 @@ final class GalleryStore: ObservableObject {
     private var folderCache: [String: CachedFolder] = [:]
     private var failedChecks = 0
     private var needsFullScan = false
+    private var phonePlaces: [String: [Double]]?
+    /// The NAS list changed since it was last saved ready to use.
+    private var indexDirty = false
+    private var warmTask: Task<Void, Never>?
 
     private var indexName: String { "nas-" + String(Files.key(account?.scope ?? "none").prefix(16)) + ".json" }
     private var aspectsName: String { "aspects-" + String(Files.key(account?.scope ?? "none").prefix(16)) + ".json" }
@@ -195,11 +201,15 @@ final class GalleryStore: ObservableObject {
 
     // MARK: Startup
 
+    /// The iPhone photos appear first, at once; the NAS joins them a moment later.
     func start() async {
-        if account != nil { await loadIndex() }
         await reloadPhone()
+        await mergeTask?.value
         loaded = true
+        refreshPhonePlaces()
         guard account != nil else { return }
+        await loadIndex()
+        await mergeTask?.value
         PlaceNames.shared.fill(Array(itemIndex.values))
         await checkConnection()
         if nasState == .connected { PhoneBackup.shared.start() }
@@ -235,6 +245,7 @@ final class GalleryStore: ObservableObject {
         PlaceNames.shared.stop()
         BackgroundJobs.schedule()
         await applyReadDates()
+        saveIndexReady()
     }
 
     // MARK: iPhone
@@ -259,12 +270,41 @@ final class GalleryStore: ObservableObject {
             if !phoneItems.isEmpty { phoneItems = []; merge() }
             return
         }
-        let fresh = await PhoneLibrary.shared.load()
+        var fresh = await PhoneLibrary.shared.load()
+        if phonePlaces == nil {
+            phonePlaces = await Task.detached(priority: .userInitiated) { Files.load("phone-places.json", as: [String: [Double]].self) ?? [:] }.value
+        }
+        Self.applyPlaces(phonePlaces ?? [:], to: &fresh)
         guard fresh != phoneItems else { return }
         phoneItems = fresh
         merge()
         // A new photo on the iPhone: copy it to the NAS if the backup is on.
         if loaded { PhoneBackup.shared.start() }
+    }
+
+    nonisolated static func applyPlaces(_ places: [String: [Double]], to items: inout [GalleryItem]) {
+        guard !places.isEmpty else { return }
+        for index in items.indices {
+            guard let id = items[index].phoneID, let place = places[id], place.count == 2 else { continue }
+            items[index].latitude = place[0]; items[index].longitude = place[1]
+        }
+    }
+
+    /// Where the iPhone photos were taken, for the map and the search: read after the
+    /// library is on screen and kept for the next launch.
+    private func refreshPhonePlaces() {
+        guard photoAccess.canRead else { return }
+        Task {
+            let places = await Task.detached(priority: .utility) { PhoneLibrary.locations() }.value
+            guard places != phonePlaces else { return }
+            phonePlaces = places
+            Task.detached(priority: .utility) { try? Files.save(places, name: "phone-places.json") }
+            var items = phoneItems
+            Self.applyPlaces(places, to: &items)
+            guard items != phoneItems else { return }
+            phoneItems = items
+            merge()
+        }
     }
 
     // MARK: NAS
@@ -355,10 +395,11 @@ final class GalleryStore: ObservableObject {
                 let addedIDs = lastAdded
                 folderCache = folders
                 needsFullScan = false
-                Task.detached(priority: .utility) { try? Files.save(NASIndex(items: scanned, scanned: scannedAt, added: addedIDs, folders: folders, version: 2), name: name) }
+                Task.detached(priority: .utility) { try? Files.save(NASIndex(items: found, scanned: scannedAt, added: addedIDs, folders: folders, version: 2, prepared: true), name: name) }
                 merge()
                 scanning = false
                 readCaptureDates()
+                Task { await warmThumbnails() }
             } catch {
                 scanStatus = nil
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
@@ -389,11 +430,17 @@ final class GalleryStore: ObservableObject {
     }
 
     private func loadIndex() async {
+        loadingIndex = true
+        defer { loadingIndex = false }
         let (aspectsFile, indexFile, capturedFile) = (aspectsName, indexName, capturedName)
         let (aspects, captured, index) = await Task.detached(priority: .userInitiated) { () -> ([String: Double], [String: CaptureInfo], NASIndex) in
-            let aspects = Files.load(aspectsFile, as: [String: Double].self) ?? [:]
-            let captured = Files.load(capturedFile, as: [String: CaptureInfo].self) ?? [:]
+            // The three files at once.
+            async let aspectsRead = Task.detached { Files.load(aspectsFile, as: [String: Double].self) ?? [:] }.value
+            async let capturedRead = Task.detached { Files.load(capturedFile, as: [String: CaptureInfo].self) ?? [:] }.value
             var index = Files.load(indexFile, as: NASIndex.self) ?? NASIndex()
+            let (aspects, captured) = await (aspectsRead, capturedRead)
+            // Saved ready to use: no need to apply and sort again.
+            if index.prepared == true { return (aspects, captured, index) }
             if !aspects.isEmpty {
                 for position in index.items.indices {
                     if let aspect = aspects[index.items[position].id] { index.items[position].aspect = aspect }
@@ -424,6 +471,34 @@ final class GalleryStore: ObservableObject {
         learnedAspects.merge(new) { _, latest in latest }
         let (all, name) = (learnedAspects, aspectsName)
         Task.detached(priority: .utility) { try? Files.save(all, name: name) }
+        indexDirty = true
+    }
+
+    /// Saves the NAS list as the next launch uses it: in order, with the dates read and the
+    /// shapes learned from thumbnails (those only change the wall from the next launch on).
+    private func saveIndexReady() {
+        guard indexDirty, account != nil, !nasItems.isEmpty else { return }
+        indexDirty = false
+        let (items, aspects, known) = (nasItems, learnedAspects, captured)
+        let (scanned, recent, folders, name) = (lastScan, lastAdded, folderCache, indexName)
+        let version = needsFullScan ? 1 : 2
+        Task.detached(priority: .utility) {
+            var ready = items
+            for position in ready.indices where known[ready[position].id]?.aspect == nil {
+                if let aspect = aspects[ready[position].id] { ready[position].aspect = aspect }
+            }
+            try? Files.save(NASIndex(items: ready, scanned: scanned, added: recent, folders: folders, version: version, prepared: true), name: name)
+        }
+    }
+
+    /// The thumbnails of the newest NAS photos, made ahead so that tab never opens gray.
+    private func warmThumbnails() async {
+        guard let account, warmTask == nil else { return }
+        let newest = Array(nasShown.prefix(1000))
+        let task = Task(priority: .utility) { await NASImageLoader.shared.warm(newest, account: account) }
+        warmTask = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        warmTask = nil
     }
 
     // MARK: Capture dates
@@ -528,7 +603,7 @@ final class GalleryStore: ObservableObject {
         nasItems = (added + nasItems).sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
         let (items, scanned, recent, folders, name) = (nasItems, lastScan, lastAdded, folderCache, indexName)
         let version = needsFullScan ? 1 : 2
-        Task.detached(priority: .utility) { try? Files.save(NASIndex(items: items, scanned: scanned, added: recent, folders: folders, version: version), name: name) }
+        Task.detached(priority: .utility) { try? Files.save(NASIndex(items: items, scanned: scanned, added: recent, folders: folders, version: version, prepared: true), name: name) }
         merge()
     }
 
@@ -552,6 +627,9 @@ final class GalleryStore: ObservableObject {
         // The backup first: new photos are safe on the NAS before anything else.
         await PhoneBackup.shared.runNow()
         guard !Task.isCancelled else { return }
+        await mergeTask?.value
+        await warmThumbnails()
+        guard !Task.isCancelled else { return }
         readCaptureDates()
         let running = datesTask
         await withTaskCancellationHandler {
@@ -560,6 +638,7 @@ final class GalleryStore: ObservableObject {
             running?.cancel()
         }
         await applyReadDates()
+        saveIndexReady()
     }
 
     private func placesText(_ done: Int, _ total: Int) -> String {
@@ -580,6 +659,7 @@ final class GalleryStore: ObservableObject {
         let (all, items) = (captured, nasItems)
         let sorted = await Task.detached(priority: .userInitiated) { Self.applying(all, to: items) }.value
         nasItems = sorted
+        indexDirty = true
         merge()
     }
 
